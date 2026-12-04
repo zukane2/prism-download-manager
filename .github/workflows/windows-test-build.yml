@@ -1,4 +1,5 @@
 name: Windows test build (temporary)
+# Temporary build helper; remove after artifact has been generated.
 
 on:
   push:
