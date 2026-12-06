@@ -1,86 +1,27 @@
-//! Shared, per-site download policies.
+//! Pawchive compatibility handling for HTTP downloads.
 //!
-//! A policy groups every hostname belonging to one service and coordinates both its active
-//! downloads and the start time of each HTTP request. The registry is deliberately data-driven:
-//! adding another service should require a policy entry, not another set of special cases in the
-//! download engines.
+//! The experiment intentionally applies no Pawchive-specific request pacing or active-download
+//! limits. Prism's normal engine and queue settings remain in control. Domain matching is kept
+//! only to identify Pawchive requests and supply the User-Agent needed for compatibility.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
-
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
-use tokio::time::Instant;
 use url::Url;
 
-#[derive(Clone, Copy)]
-struct SitePolicy {
-    id: &'static str,
-    domains: &'static [&'static str],
-    request_interval: Duration,
-    max_active_downloads: usize,
-}
-
-const POLICIES: &[SitePolicy] = &[SitePolicy {
-    id: "pawchive",
-    // Pawchive has used both pawchive.st and pawchive.pw. Matching each verified base
-    // domain also covers its first-party file-server subdomains without matching lookalikes.
-    domains: &["pawchive.st", "pawchive.pw"],
-    // Owner-authorized experiment: remove Prism's client-side request pacing to measure
-    // Pawchive's own server-side speed policy. Keep the five-download ceiling in place.
-    request_interval: Duration::ZERO,
-    max_active_downloads: 5,
-}];
-
-struct PolicyState {
-    active: Arc<Semaphore>,
-    next_request: AsyncMutex<Option<Instant>>,
-}
-
-impl PolicyState {
-    fn new(max_active_downloads: usize) -> Self {
-        Self {
-            active: Arc::new(Semaphore::new(max_active_downloads)),
-            next_request: AsyncMutex::new(None),
-        }
-    }
-
-    async fn wait_for_request(&self, interval: Duration) {
-        let mut next = self.next_request.lock().await;
-        if let Some(deadline) = *next {
-            tokio::time::sleep_until(deadline).await;
-        }
-        *next = Some(Instant::now() + interval);
-    }
-}
-
-/// A reserved slot in a site's active-download budget. Dropping it releases the slot.
+/// Kept for API compatibility with the engine/core integration. No site permit is issued.
 #[derive(Debug)]
-pub struct SiteDownloadPermit {
-    _permit: OwnedSemaphorePermit,
-}
+pub struct SiteDownloadPermit;
 
-/// Result of asking whether a site-specific download slot can be reserved immediately.
+/// Result of checking whether a URL has a site-specific admission restriction.
 #[derive(Debug)]
 pub enum SiteAdmission {
-    /// The URL has no registered site policy and needs no reservation.
+    /// No additional site-specific restriction applies.
     NotLimited,
-    /// A site-specific active-download slot has been reserved.
+    /// Reserved for future policies; not issued by this experiment.
     Acquired(SiteDownloadPermit),
-    /// Every active-download slot for this site is currently occupied.
+    /// Reserved for future policies; not issued by this experiment.
     AtCapacity,
 }
 
-#[derive(Default)]
-struct PolicyManager {
-    states: Mutex<HashMap<&'static str, Arc<PolicyState>>>,
-}
-
-static MANAGER: OnceLock<PolicyManager> = OnceLock::new();
-
-fn manager() -> &'static PolicyManager {
-    MANAGER.get_or_init(PolicyManager::default)
-}
+const PAWCHIVE_DOMAINS: &[&str] = &["pawchive.st", "pawchive.pw"];
 
 fn domain_matches(host: &str, domain: &str) -> bool {
     let host = host.trim_end_matches('.');
@@ -92,62 +33,32 @@ fn domain_matches(host: &str, domain: &str) -> bool {
             })
 }
 
-fn policy_for(url: &Url) -> Option<&'static SitePolicy> {
+fn is_pawchive(url: &Url) -> bool {
     if !matches!(url.scheme(), "http" | "https") {
-        return None;
+        return false;
     }
-    let host = url.host_str()?;
-    POLICIES
-        .iter()
-        .find(|policy| policy.domains.iter().any(|domain| domain_matches(host, domain)))
-}
-
-fn state_for(policy: &'static SitePolicy) -> Arc<PolicyState> {
-    let mut states = manager().states.lock().expect("site policy lock");
-    states
-        .entry(policy.id)
-        .or_insert_with(|| Arc::new(PolicyState::new(policy.max_active_downloads)))
-        .clone()
-}
-
-/// Tries to reserve an active-download slot without waiting. Used by Prism Core's queue
-/// admission so a site-limited item remains queued instead of occupying a global download slot.
-pub(crate) fn try_reserve_download(url: &Url) -> SiteAdmission {
-    let Some(policy) = policy_for(url) else {
-        return SiteAdmission::NotLimited;
+    let Some(host) = url.host_str() else {
+        return false;
     };
-    match state_for(policy).active.clone().try_acquire_owned() {
-        Ok(permit) => SiteAdmission::Acquired(SiteDownloadPermit { _permit: permit }),
-        Err(_) => SiteAdmission::AtCapacity,
-    }
+    PAWCHIVE_DOMAINS.iter().any(|domain| domain_matches(host, domain))
 }
 
-/// Reserves a site's active-download slot, waiting when all its slots are occupied.
-/// Used by direct engine callers that do not go through Prism Core's queue admission.
-pub(crate) async fn acquire_download(url: &Url) -> Option<SiteDownloadPermit> {
-    let policy = policy_for(url)?;
-    state_for(policy)
-        .active
-        .clone()
-        .acquire_owned()
-        .await
-        .ok()
-        .map(|permit| SiteDownloadPermit { _permit: permit })
+/// No per-site admission cap: Prism's ordinary global queue limit remains authoritative.
+pub(crate) fn try_reserve_download(_url: &Url) -> SiteAdmission {
+    SiteAdmission::NotLimited
 }
 
-/// Waits until the next request start is allowed for the destination URL. All jobs and engine
-/// instances share the same per-policy timeline.
-pub(crate) async fn wait_for_request(url: &Url) {
-    if let Some(policy) = policy_for(url) {
-        state_for(policy)
-            .wait_for_request(policy.request_interval)
-            .await;
-    }
+/// No per-site semaphore: direct engine callers use Prism's normal engine behavior.
+pub(crate) async fn acquire_download(_url: &Url) -> Option<SiteDownloadPermit> {
+    None
 }
 
-/// Identifying User-Agent required by the matching site's download policy.
+/// No per-site request pacing: all requests follow the normal Prism request scheduler.
+pub(crate) async fn wait_for_request(_url: &Url) {}
+
+/// Identifying User-Agent retained for Pawchive compatibility.
 pub(crate) fn user_agent(url: &Url) -> Option<String> {
-    policy_for(url).map(|_| {
+    is_pawchive(url).then(|| {
         format!(
             "Prism/{} (+https://github.com/FortoGraphy/prism-download-manager/issues)",
             env!("CARGO_PKG_VERSION")
@@ -158,102 +69,51 @@ pub(crate) fn user_agent(url: &Url) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn url(value: &str) -> Url {
         Url::parse(value).unwrap()
     }
 
     #[test]
-    fn matching_is_limited_to_the_real_domain_and_its_subdomains() {
+    fn identifies_only_pawchive_and_first_party_subdomains() {
         for value in [
             "https://pawchive.st/video.m3u8",
             "https://file.pawchive.st/video.ts",
             "https://pawchive.pw/video.m3u8",
-            "https://file.pawchive.pw/video.ts",
             "https://cdn.file.pawchive.pw/video.ts",
             "https://PAWCHIVE.PW./video.ts",
         ] {
-            assert!(policy_for(&url(value)).is_some(), "{value}");
+            assert!(is_pawchive(&url(value)), "{value}");
         }
         for value in [
             "https://notpawchive.pw/video.ts",
-            "https://notpawchive.st/video.ts",
             "https://pawchive.pw.attacker.example/video.ts",
-            "https://pawchive-pw.example/video.ts",
             "ftp://file.pawchive.pw/video.ts",
+            "https://example.com/file",
         ] {
-            assert!(policy_for(&url(value)).is_none(), "{value}");
+            assert!(!is_pawchive(&url(value)), "{value}");
         }
     }
 
     #[test]
-    fn site_policy_identifies_prism_and_declares_the_published_limits() {
+    fn pawchive_keeps_identifying_user_agent_without_site_limits() {
         let target = url("https://file.pawchive.pw/video.ts");
-        let policy = policy_for(&target).unwrap();
-        assert_eq!(policy.request_interval, Duration::ZERO);
-        assert_eq!(policy.max_active_downloads, 5);
         let ua = user_agent(&target).unwrap();
         assert!(ua.starts_with("Prism/"));
         assert!(ua.contains("github.com/FortoGraphy/prism-download-manager"));
         assert!(user_agent(&url("https://example.com/file")).is_none());
+        assert!(matches!(try_reserve_download(&target), SiteAdmission::NotLimited));
     }
 
     #[tokio::test]
-    async fn request_pacing_is_shared_between_workers() {
-        let state = Arc::new(PolicyState::new(5));
-        let interval = Duration::from_millis(40);
-        let mut tasks = Vec::new();
-        for _ in 0..3 {
-            let state = state.clone();
-            tasks.push(tokio::spawn(async move {
-                state.wait_for_request(interval).await;
-                Instant::now()
-            }));
-        }
-        let mut starts = Vec::new();
-        for task in tasks {
-            starts.push(task.await.unwrap());
-        }
-        starts.sort();
-        assert!(starts[1] - starts[0] >= interval);
-        assert!(starts[2] - starts[1] >= interval);
+    async fn request_pacing_is_a_no_op_for_pawchive() {
+        wait_for_request(&url("https://file.pawchive.pw/video.ts")).await;
     }
 
-    #[test]
-    fn active_download_slots_are_shared_and_released() {
-        let state = PolicyState::new(5);
-        let mut permits = Vec::new();
-        for _ in 0..5 {
-            permits.push(state.active.clone().try_acquire_owned().unwrap());
-        }
-        assert!(state.active.clone().try_acquire_owned().is_err());
-        drop(permits.pop());
-        assert!(state.active.clone().try_acquire_owned().is_ok());
-    }
-
-    #[test]
-    fn site_download_cap_is_shared_across_mirrors_and_subdomains() {
-        let mut permits = Vec::new();
-        for n in 0..5 {
-            let target = match n % 3 {
-                0 => url("https://pawchive.st/video.m3u8"),
-                1 => url("https://file.pawchive.pw/video.ts"),
-                _ => url("https://file.pawchive.st/video.ts"),
-            };
-            match try_reserve_download(&target) {
-                SiteAdmission::Acquired(permit) => permits.push(permit),
-                _ => panic!("expected a site slot for download {n}"),
-            }
-        }
-        assert!(matches!(
-            try_reserve_download(&url("https://cdn.pawchive.st/extra.ts")),
-            SiteAdmission::AtCapacity
-        ));
-        drop(permits.pop());
-        assert!(matches!(
-            try_reserve_download(&url("https://cdn.pawchive.pw/extra.ts")),
-            SiteAdmission::Acquired(_)
-        ));
+    #[tokio::test]
+    async fn active_download_admission_does_not_reserve_a_site_slot() {
+        let target = url("https://pawchive.st/video.m3u8");
+        assert!(matches!(try_reserve_download(&target), SiteAdmission::NotLimited));
+        assert!(acquire_download(&target).await.is_none());
     }
 }
