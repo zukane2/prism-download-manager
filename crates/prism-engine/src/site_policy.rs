@@ -26,7 +26,9 @@ const POLICIES: &[SitePolicy] = &[SitePolicy {
     // Pawchive has used both pawchive.st and pawchive.pw. Matching each verified base
     // domain also covers its first-party file-server subdomains without matching lookalikes.
     domains: &["pawchive.st", "pawchive.pw"],
-    request_interval: Duration::from_secs(1),
+    // Owner-authorized experiment: remove Prism's client-side request pacing to measure
+    // Pawchive's own server-side speed policy. Keep the five-download ceiling in place.
+    request_interval: Duration::ZERO,
     max_active_downloads: 5,
 }];
 
@@ -189,7 +191,7 @@ mod tests {
     fn site_policy_identifies_prism_and_declares_the_published_limits() {
         let target = url("https://file.pawchive.pw/video.ts");
         let policy = policy_for(&target).unwrap();
-        assert_eq!(policy.request_interval, Duration::from_secs(1));
+        assert_eq!(policy.request_interval, Duration::ZERO);
         assert_eq!(policy.max_active_downloads, 5);
         let ua = user_agent(&target).unwrap();
         assert!(ua.starts_with("Prism/"));
