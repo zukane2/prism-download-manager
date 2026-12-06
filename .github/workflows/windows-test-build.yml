@@ -3,7 +3,7 @@ name: Windows combined test build (temporary)
 
 on:
   push:
-    branches: [build/pawchive-sidebar-rail-test]
+    branches: [build/pawchive-sidebar-rail-test, "experiment/pawchive-performance-benchmark"]
   pull_request:
 
 permissions:
@@ -44,7 +44,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force packaging/out | Out-Null
           @"
-          Prism Pawchive + collapsible-sidebar test build
+          Prism Pawchive server-side speed test build
           Source branch: ${{ github.ref_name }}
           Source commit: ${{ github.sha }}
           Workflow run: ${{ github.run_id }}
@@ -54,7 +54,7 @@ jobs:
           "@ | Set-Content packaging/out/BUILD-INFO.txt -Encoding utf8
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: prism-pawchive-sidebar-windows-test
+          name: prism-pawchive-server-limit-test
           path: |
             target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
             packaging/out/*.zip
