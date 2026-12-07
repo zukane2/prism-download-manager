@@ -1,50 +1,67 @@
-//! Pawchive compatibility and active-download admission.
+//! Shared, per-site download policies.
 //!
-//! Pawchive has no client-side request pacing in this experiment. A shared five-download
-//! semaphore limits the number of active Pawchive download items; additional items remain in
-//! Prism's queue until a slot is released. Prism's normal per-file connection settings apply.
+//! A policy groups every hostname belonging to one service and coordinates both its active
+//! downloads and the start time of each HTTP request. The registry is deliberately data-driven:
+//! adding another service should require a policy entry, not another set of special cases in the
+//! download engines.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 use url::Url;
 
+#[derive(Clone, Copy)]
 struct SitePolicy {
     id: &'static str,
     domains: &'static [&'static str],
+    request_interval: Duration,
     max_active_downloads: usize,
 }
 
 const POLICIES: &[SitePolicy] = &[SitePolicy {
     id: "pawchive",
-    // Match the verified base domains and first-party subdomains, but not lookalikes.
+    // Pawchive has used both pawchive.st and pawchive.pw. Matching each verified base
+    // domain also covers its first-party file-server subdomains without matching lookalikes.
     domains: &["pawchive.st", "pawchive.pw"],
+    request_interval: Duration::from_secs(1),
     max_active_downloads: 5,
 }];
 
 struct PolicyState {
     active: Arc<Semaphore>,
+    next_request: AsyncMutex<Option<Instant>>,
 }
 
 impl PolicyState {
     fn new(max_active_downloads: usize) -> Self {
         Self {
             active: Arc::new(Semaphore::new(max_active_downloads)),
+            next_request: AsyncMutex::new(None),
         }
+    }
+
+    async fn wait_for_request(&self, interval: Duration) {
+        let mut next = self.next_request.lock().await;
+        if let Some(deadline) = *next {
+            tokio::time::sleep_until(deadline).await;
+        }
+        *next = Some(Instant::now() + interval);
     }
 }
 
-/// A reserved slot in the site's active-download budget. Dropping it releases the slot.
+/// A reserved slot in a site's active-download budget. Dropping it releases the slot.
 #[derive(Debug)]
 pub struct SiteDownloadPermit {
     _permit: OwnedSemaphorePermit,
 }
 
-/// Result of checking whether a URL can start under its site's active-download budget.
+/// Result of asking whether a site-specific download slot can be reserved immediately.
 #[derive(Debug)]
 pub enum SiteAdmission {
-    /// The URL has no registered site-specific admission limit.
+    /// The URL has no registered site policy and needs no reservation.
     NotLimited,
     /// A site-specific active-download slot has been reserved.
     Acquired(SiteDownloadPermit),
@@ -91,7 +108,8 @@ fn state_for(policy: &'static SitePolicy) -> Arc<PolicyState> {
         .clone()
 }
 
-/// Tries to reserve one of the five Pawchive download slots without blocking Prism's queue.
+/// Tries to reserve an active-download slot without waiting. Used by Prism Core's queue
+/// admission so a site-limited item remains queued instead of occupying a global download slot.
 pub(crate) fn try_reserve_download(url: &Url) -> SiteAdmission {
     let Some(policy) = policy_for(url) else {
         return SiteAdmission::NotLimited;
@@ -102,7 +120,7 @@ pub(crate) fn try_reserve_download(url: &Url) -> SiteAdmission {
     }
 }
 
-/// Reserves a site's active-download slot, waiting when all Pawchive slots are occupied.
+/// Reserves a site's active-download slot, waiting when all its slots are occupied.
 /// Used by direct engine callers that do not go through Prism Core's queue admission.
 pub(crate) async fn acquire_download(url: &Url) -> Option<SiteDownloadPermit> {
     let policy = policy_for(url)?;
@@ -115,10 +133,17 @@ pub(crate) async fn acquire_download(url: &Url) -> Option<SiteDownloadPermit> {
         .map(|permit| SiteDownloadPermit { _permit: permit })
 }
 
-/// Deliberately no request-start pacing: Pawchive's own server controls transfer speed.
-pub(crate) async fn wait_for_request(_url: &Url) {}
+/// Waits until the next request start is allowed for the destination URL. All jobs and engine
+/// instances share the same per-policy timeline.
+pub(crate) async fn wait_for_request(url: &Url) {
+    if let Some(policy) = policy_for(url) {
+        state_for(policy)
+            .wait_for_request(policy.request_interval)
+            .await;
+    }
+}
 
-/// Identifying User-Agent retained for Pawchive compatibility.
+/// Identifying User-Agent required by the matching site's download policy.
 pub(crate) fn user_agent(url: &Url) -> Option<String> {
     policy_for(url).map(|_| {
         format!(
@@ -131,13 +156,14 @@ pub(crate) fn user_agent(url: &Url) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn url(value: &str) -> Url {
         Url::parse(value).unwrap()
     }
 
     #[test]
-    fn matching_covers_pawchive_domains_and_subdomains_but_rejects_lookalikes() {
+    fn matching_is_limited_to_the_real_domain_and_its_subdomains() {
         for value in [
             "https://pawchive.st/video.m3u8",
             "https://file.pawchive.st/video.ts",
@@ -160,44 +186,71 @@ mod tests {
     }
 
     #[test]
-    fn pawchive_keeps_identifying_user_agent_and_other_sites_are_unchanged() {
+    fn site_policy_identifies_prism_and_declares_the_published_limits() {
         let target = url("https://file.pawchive.pw/video.ts");
+        let policy = policy_for(&target).unwrap();
+        assert_eq!(policy.request_interval, Duration::from_secs(1));
+        assert_eq!(policy.max_active_downloads, 5);
         let ua = user_agent(&target).unwrap();
         assert!(ua.starts_with("Prism/"));
         assert!(ua.contains("github.com/FortoGraphy/prism-download-manager"));
         assert!(user_agent(&url("https://example.com/file")).is_none());
-        assert!(matches!(
-            try_reserve_download(&url("https://example.com/file")),
-            SiteAdmission::NotLimited
-        ));
     }
 
     #[tokio::test]
-    async fn request_pacing_remains_disabled() {
-        wait_for_request(&url("https://file.pawchive.pw/video.ts")).await;
+    async fn request_pacing_is_shared_between_workers() {
+        let state = Arc::new(PolicyState::new(5));
+        let interval = Duration::from_millis(40);
+        let mut tasks = Vec::new();
+        for _ in 0..3 {
+            let state = state.clone();
+            tasks.push(tokio::spawn(async move {
+                state.wait_for_request(interval).await;
+                Instant::now()
+            }));
+        }
+        let mut starts = Vec::new();
+        for task in tasks {
+            starts.push(task.await.unwrap());
+        }
+        starts.sort();
+        assert!(starts[1] - starts[0] >= interval);
+        assert!(starts[2] - starts[1] >= interval);
     }
 
     #[test]
-    fn shared_five_download_cap_applies_across_both_domains_and_subdomains() {
+    fn active_download_slots_are_shared_and_released() {
+        let state = PolicyState::new(5);
+        let mut permits = Vec::new();
+        for _ in 0..5 {
+            permits.push(state.active.clone().try_acquire_owned().unwrap());
+        }
+        assert!(state.active.clone().try_acquire_owned().is_err());
+        drop(permits.pop());
+        assert!(state.active.clone().try_acquire_owned().is_ok());
+    }
+
+    #[test]
+    fn site_download_cap_is_shared_across_mirrors_and_subdomains() {
         let mut permits = Vec::new();
         for n in 0..5 {
             let target = match n % 3 {
                 0 => url("https://pawchive.st/video.m3u8"),
                 1 => url("https://file.pawchive.pw/video.ts"),
-                _ => url("https://cdn.file.pawchive.st/video.ts"),
+                _ => url("https://file.pawchive.st/video.ts"),
             };
             match try_reserve_download(&target) {
                 SiteAdmission::Acquired(permit) => permits.push(permit),
-                _ => panic!("expected a Pawchive slot for download {n}"),
+                _ => panic!("expected a site slot for download {n}"),
             }
         }
         assert!(matches!(
-            try_reserve_download(&url("https://pawchive.pw/sixth.m3u8")),
+            try_reserve_download(&url("https://cdn.pawchive.st/extra.ts")),
             SiteAdmission::AtCapacity
         ));
         drop(permits.pop());
         assert!(matches!(
-            try_reserve_download(&url("https://cdn.pawchive.pw/next.ts")),
+            try_reserve_download(&url("https://cdn.pawchive.pw/extra.ts")),
             SiteAdmission::Acquired(_)
         ));
     }
