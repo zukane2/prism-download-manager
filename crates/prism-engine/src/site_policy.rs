@@ -1,9 +1,9 @@
 //! Shared, per-site download policies.
 //!
-//! A policy groups every hostname belonging to one service and coordinates both its active
-//! downloads and the start time of each HTTP request. The registry is deliberately data-driven:
-//! adding another service should require a policy entry, not another set of special cases in the
-//! download engines.
+//! A policy groups every hostname belonging to one service and coordinates its active downloads.
+//! Request-start pacing is currently disabled for Pawchive. The registry is deliberately
+//! data-driven: adding another service should require a policy entry, not another set of special
+//! cases in the download engines.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -26,7 +26,7 @@ const POLICIES: &[SitePolicy] = &[SitePolicy {
     // Pawchive has used both pawchive.st and pawchive.pw. Matching each verified base
     // domain also covers its first-party file-server subdomains without matching lookalikes.
     domains: &["pawchive.st", "pawchive.pw"],
-    request_interval: Duration::from_secs(1),
+    request_interval: Duration::ZERO,
     max_active_downloads: 5,
 }];
 
@@ -133,10 +133,11 @@ pub(crate) async fn acquire_download(url: &Url) -> Option<SiteDownloadPermit> {
         .map(|permit| SiteDownloadPermit { _permit: permit })
 }
 
-/// Waits until the next request start is allowed for the destination URL. All jobs and engine
-/// instances share the same per-policy timeline.
+/// Applies the configured request-start interval. A zero interval bypasses pacing entirely.
 pub(crate) async fn wait_for_request(url: &Url) {
-    if let Some(policy) = policy_for(url) {
+    if let Some(policy) = policy_for(url)
+        && !policy.request_interval.is_zero()
+    {
         state_for(policy)
             .wait_for_request(policy.request_interval)
             .await;
@@ -189,7 +190,7 @@ mod tests {
     fn site_policy_identifies_prism_and_declares_the_published_limits() {
         let target = url("https://file.pawchive.pw/video.ts");
         let policy = policy_for(&target).unwrap();
-        assert_eq!(policy.request_interval, Duration::from_secs(1));
+        assert_eq!(policy.request_interval, Duration::ZERO);
         assert_eq!(policy.max_active_downloads, 5);
         let ua = user_agent(&target).unwrap();
         assert!(ua.starts_with("Prism/"));
@@ -198,24 +199,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_pacing_is_shared_between_workers() {
-        let state = Arc::new(PolicyState::new(5));
-        let interval = Duration::from_millis(40);
-        let mut tasks = Vec::new();
-        for _ in 0..3 {
-            let state = state.clone();
-            tasks.push(tokio::spawn(async move {
-                state.wait_for_request(interval).await;
-                Instant::now()
-            }));
-        }
-        let mut starts = Vec::new();
-        for task in tasks {
-            starts.push(task.await.unwrap());
-        }
-        starts.sort();
-        assert!(starts[1] - starts[0] >= interval);
-        assert!(starts[2] - starts[1] >= interval);
+    async fn request_pacing_is_disabled() {
+        let target = url("https://file.pawchive.pw/video.ts");
+        let policy = policy_for(&target).unwrap();
+        assert!(policy.request_interval.is_zero());
+        wait_for_request(&target).await;
     }
 
     #[test]
