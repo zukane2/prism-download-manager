@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, "test/v1.3.2-pawchive-no-pacing"]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
