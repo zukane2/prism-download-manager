@@ -1,0 +1,88 @@
+name: Windows Pawchive Pacing Test Build
+
+on:
+  push:
+    branches:
+      - build/pawchive-pacing-no-cap
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-pawchive-pacing-test-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Build Prism 1.3.3 installer and portable ZIP
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: |
+          npm ci --prefix app
+          npm ci --prefix extension
+
+      - name: Build browser extension
+        run: npm run build --prefix extension
+
+      - name: Build native messaging host
+        run: node scripts/build-sidecar.mjs --target x86_64-pc-windows-msvc
+
+      - name: Build Windows installer
+        working-directory: app
+        run: npx tauri build --target x86_64-pc-windows-msvc --bundles nsis
+
+      - name: Verify installer
+        shell: pwsh
+        run: |
+          $installers = @(Get-ChildItem "target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe")
+          if ($installers.Count -eq 0) {
+            throw "Tauri completed without producing the expected NSIS installer."
+          }
+          $installers | ForEach-Object {
+            Write-Host ("Built: {0} ({1:N2} MB)" -f $_.FullName, ($_.Length / 1MB))
+          }
+
+      - name: Build portable ZIP
+        shell: pwsh
+        run: ./scripts/make-portable.ps1 -Target x86_64-pc-windows-msvc
+
+      - name: Verify portable ZIP
+        shell: pwsh
+        run: |
+          $portable = @(Get-ChildItem "packaging/out/Prism-*-windows-x64-portable.zip")
+          if ($portable.Count -ne 1 -or $portable[0].Length -eq 0) {
+            throw "Expected exactly one non-empty Prism portable ZIP."
+          }
+          Write-Host ("Built: {0} ({1:N2} MB)" -f $portable[0].FullName, ($portable[0].Length / 1MB))
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: prism-pawchive-pacing-no-cap-windows-x64
+          path: target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: prism-pawchive-pacing-no-cap-windows-x64-portable
+          path: packaging/out/Prism-*-windows-x64-portable.zip
+          if-no-files-found: error
+          retention-days: 14
